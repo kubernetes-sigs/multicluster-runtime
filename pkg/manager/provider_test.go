@@ -119,10 +119,14 @@ func startStandby(ctx context.Context, provider multicluster.Provider) {
 	}})).To(Succeed())
 
 	ctx, cancel := context.WithCancel(ctx)
-	DeferCleanup(cancel)
+	done := make(chan error, 1)
 	go func() {
-		_ = mgr.Start(ctx)
+		done <- mgr.Start(ctx)
 	}()
+	DeferCleanup(func() {
+		cancel()
+		Eventually(done).WithTimeout(10 * time.Second).Should(Receive(BeNil()))
+	})
 	Eventually(running).WithTimeout(10 * time.Second).Should(BeClosed())
 }
 
