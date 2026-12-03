@@ -28,13 +28,17 @@ following controller-runtime releases. The process is as follows:
    ```
    (Skip this step for patch releases — the release commit is already on the existing release
    branch.)
-1. Push all tags created by the script:
+1. Push the provider tags first, then push the main tag separately (GitHub Actions
+   does not trigger tag push workflows when more than 3 tags are pushed in a single
+   `git push`):
    ```sh
-   git push origin v${MAJOR}.${MINOR}.${PATCH} \
+   git push origin \
      providers/cluster-inventory-api/v${MAJOR}.${MINOR}.${PATCH} \
      providers/cluster-api/v${MAJOR}.${MINOR}.${PATCH} \
      providers/file/v${MAJOR}.${MINOR}.${PATCH} \
      providers/kind/v${MAJOR}.${MINOR}.${PATCH}
+   git push origin v${MAJOR}.${MINOR}.${PATCH}
    ```
-1. The main tag is promoted to a release on GitHub with the changelog attached.
+1. Pushing the main tag triggers `.github/workflows/release.yaml` to create a draft
+   release on GitHub with generated release notes. Review the draft and publish it.
 1. The release issue is closed.

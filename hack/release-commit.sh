@@ -18,15 +18,15 @@ set -o errexit
 TAG=${1}
 GIT_TAG_OPTIONS=${GIT_TAG_OPTIONS:-}
 GIT_COMMIT_OPTIONS=${GIT_COMMIT_OPTIONS:-}
-GIT_COMMIT_PUSH=${GIT_COMMITS_PUSH:-}
-GIT_COMMIT_REMOTE=${GIT_COMMITS_REMOTE:-}
+GIT_COMMIT_PUSH=${GIT_COMMIT_PUSH:-}
+GIT_COMMIT_REMOTE=${GIT_COMMIT_REMOTE:-}
 
 echo "Updating all modules ..."
 
 find "providers" "examples" -name go.mod | while read -r GOMOD; do
     module=$(dirname "${GOMOD}")
     if [ "$(git tag -l "${module}/${TAG}")" ]; then
-        echo "${module}/${LTAG} already exists. Do you really need to run this script?"
+        echo "${module}/${TAG} already exists. Do you really need to run this script?"
         exit 1
     fi
 
