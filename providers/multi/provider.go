@@ -54,6 +54,9 @@ type Options struct {
 	// in the logs.
 	// Default: ""
 	LoggerSuffix string
+	// Logger is the logger that should be used by this provider.
+	// If none is set, it defaults to the log.Log global logger.
+	Logger logr.Logger
 }
 
 // Provider is a multicluster.Provider that manages multiple providers.
@@ -88,11 +91,15 @@ func New(opts Options) *Provider {
 		p.opts.ChannelSize = 10
 	}
 
+	logger := opts.Logger
+	if logger.GetSink() == nil {
+		logger = log.Log
+	}
 	loggerName := "multi-provider"
 	if p.opts.LoggerSuffix != "" {
 		loggerName += "-" + p.opts.LoggerSuffix
 	}
-	p.log = log.Log.WithName(loggerName)
+	p.log = logger.WithName(loggerName)
 
 	p.indexers = make([]index, 0)
 	p.providers = make(map[string]multicluster.Provider)

@@ -51,13 +51,20 @@ type Options struct {
 	ClusterOptions []cluster.Option
 	// RESTOptions is the list of options to pass to the rest client.
 	RESTOptions []func(cfg *rest.Config) error
+	// Logger is the logger that should be used by this provider.
+	// If none is set, it defaults to the log.Log global logger.
+	Logger logr.Logger
 }
 
 // New creates a new kind cluster Provider.
 func New(opts Options) *Provider {
+	logger := opts.Logger
+	if logger.GetSink() == nil {
+		logger = log.Log
+	}
 	return &Provider{
 		opts:      opts,
-		log:       log.Log.WithName("kind-cluster-provider"),
+		log:       logger.WithName("kind-cluster-provider"),
 		clusters:  map[multicluster.ClusterName]cluster.Cluster{},
 		cancelFns: map[multicluster.ClusterName]context.CancelFunc{},
 	}

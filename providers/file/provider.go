@@ -68,6 +68,10 @@ type Options struct {
 
 	// ClusterOptions is the list of options to pass to the cluster object.
 	ClusterOptions []cluster.Option
+
+	// Logger is the logger that should be used by this provider.
+	// If none is set, it defaults to the log.Log global logger.
+	Logger logr.Logger
 }
 
 // DefaultKubeconfigGlobs are the default glob patterns when searching
@@ -116,7 +120,11 @@ func New(opts Options) (*Provider, error) {
 		p.opts.Separator = "+"
 	}
 
-	p.log = log.Log.WithName("file-cluster-provider")
+	logger := opts.Logger
+	if logger.GetSink() == nil {
+		logger = log.Log
+	}
+	p.log = logger.WithName("file-cluster-provider")
 	p.Clusters = clusters.New[cluster.Cluster]()
 	p.Clusters.ErrorHandler = p.log.Error
 
