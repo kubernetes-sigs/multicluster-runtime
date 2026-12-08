@@ -8,7 +8,7 @@ replace (
 )
 
 require (
-	sigs.k8s.io/multicluster-runtime v0.25.2
+	sigs.k8s.io/multicluster-runtime v0.25.3
 	sigs.k8s.io/multicluster-runtime/providers/file v0.22.0-beta.0
 )
 
