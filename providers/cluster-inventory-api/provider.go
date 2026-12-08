@@ -61,6 +61,10 @@ type Options struct {
 	// If not provided, a default readiness check is used which checks for the
 	// ControlPlaneHealthy condition on the ClusterProfile.
 	IsReady func(ctx context.Context, clp *clusterinventoryv1alpha2.ClusterProfile) bool
+
+	// Logger is the logger that should be used by this provider.
+	// If none is set, it defaults to the log.Log global logger.
+	Logger logr.Logger
 }
 
 type index struct {
@@ -102,7 +106,11 @@ func setDefaults(opts *Options) {
 // New creates a new Cluster Inventory API cluster Provider.
 // You must call SetupWithManager to set up the provider with the manager.
 func New(opts Options) (*Provider, error) {
-	logger := log.Log.WithName("cluster-inventory-api-cluster-provider")
+	logger := opts.Logger
+	if logger.GetSink() == nil {
+		logger = log.Log
+	}
+	logger = logger.WithName("cluster-inventory-api-cluster-provider")
 	ctx := log.IntoContext(context.Background(), logger)
 	strategy, err := kubeconfigstrategy.New(ctx, opts.KubeconfigStrategyOption)
 	if err != nil {

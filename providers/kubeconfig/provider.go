@@ -69,10 +69,14 @@ func New(opts Options) *Provider {
 	if opts.ControllerName == "" {
 		opts.ControllerName = DefaultControllerName
 	}
+	logger := opts.Logger
+	if logger.GetSink() == nil {
+		logger = log.Log
+	}
 
 	return &Provider{
 		opts:     opts,
-		log:      log.Log.WithName("kubeconfig-provider"),
+		log:      logger.WithName("kubeconfig-provider"),
 		clusters: map[multicluster.ClusterName]activeCluster{},
 	}
 }
@@ -91,6 +95,9 @@ type Options struct {
 	RESTOptions []func(cfg *rest.Config) error
 	// ControllerName is passed to the controller setup.
 	ControllerName string
+	// Logger is the logger that should be used by this provider.
+	// If none is set, it defaults to the log.Log global logger.
+	Logger logr.Logger
 }
 
 type index struct {
