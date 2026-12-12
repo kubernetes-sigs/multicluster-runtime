@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"strconv"
 	"sync/atomic"
+	"testing"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -309,6 +311,77 @@ var _ = Describe("Provider Multi", Ordered, func() {
 		})
 	})
 })
+
+// stubProvider is a plain provider that is not runnable, so adding it only
+// exercises the lookup in startProvider and never calls Engage.
+type stubProvider struct{}
+
+func (s *stubProvider) Get(_ context.Context, _ multicluster.ClusterName) (cluster.Cluster, error) {
+	return nil, multicluster.ErrClusterNotFound
+}
+
+func (s *stubProvider) IndexField(_ context.Context, _ client.Object, _ string, _ client.IndexerFunc) error {
+	return nil
+}
+
+func TestAddProviderManyAfterStart(t *testing.T) {
+	// Keep the buffer small so the adds below overrun it on the first few
+	// iterations instead of depending on the default size at all.
+	p := New(Options{ChannelSize: 2})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	go func() {
+		_ = p.Start(ctx, nil)
+	}()
+
+	// Wait for Start to create the notification channel. Providers added
+	// before that are picked up by the initial snapshot in Start and never
+	// go through the channel, so they would not exercise the send below.
+	for {
+		p.lock.RLock()
+		ready := p.providerNameCh != nil
+		p.lock.RUnlock()
+		if ready {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the provider to start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	// Regression test for #227. Adding providers back to back used to block
+	// in AddProvider once the channel buffer filled up, while still holding
+	// the write lock. That in turn blocked the consumer, which needs the
+	// read lock to start each provider, so neither side could move again.
+	done := make(chan error, 1)
+	go func() {
+		for i := range 15 {
+			name := fmt.Sprintf("provider-%d", i)
+			if err := p.AddProvider(name, &stubProvider{}); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("adding providers after start: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out adding providers after start, AddProvider appears to have deadlocked")
+	}
+
+	if got := len(p.ProviderNames()); got != 15 {
+		t.Errorf("expected 15 providers to be registered, got %d", got)
+	}
+}
 
 var _ multicluster.ProviderRunnable = &countingProvider{}
 

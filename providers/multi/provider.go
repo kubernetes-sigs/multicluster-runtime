@@ -228,18 +228,24 @@ func (p *Provider) GetProvider(providerName string) (multicluster.Provider, bool
 // is returned.
 func (p *Provider) AddProvider(providerName string, provider multicluster.Provider) error {
 	p.lock.Lock()
-	defer p.lock.Unlock()
 
 	_, ok := p.providers[providerName]
 	if ok {
+		p.lock.Unlock()
 		return fmt.Errorf("provider already exists for provider name %q", providerName)
 	}
 
 	p.log.Info("adding provider", "providerName", providerName)
 
 	p.providers[providerName] = provider
-	if p.providerNameCh != nil {
-		p.providerNameCh <- providerName
+	providerNameCh := p.providerNameCh
+	p.lock.Unlock()
+
+	// Notify outside the lock. The consumer calls startProvider, which
+	// takes the read lock, so sending while holding the write lock
+	// deadlocks once the channel buffer fills up.
+	if providerNameCh != nil {
+		providerNameCh <- providerName
 	}
 
 	return nil
