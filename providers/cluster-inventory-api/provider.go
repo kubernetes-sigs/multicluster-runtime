@@ -176,6 +176,11 @@ func (p *Provider) Get(_ context.Context, clusterName multicluster.ClusterName) 
 }
 
 // Reconcile is the reconcile loop for the Cluster Inventory API cluster Provider.
+//
+// p.lock is only ever held for short map/slice reads and writes. No blocking
+// member operation (readiness checks, kubeconfig retrieval, cluster creation,
+// cache indexing/sync, or Engage) runs while the lock is held, so a slow or
+// hung member setup cannot block Get for already engaged clusters.
 func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	key := multicluster.ClusterName(req.NamespacedName.String())
 
@@ -189,10 +194,12 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 			log.Error(err, "failed to get cluster profile")
 
 			p.lock.Lock()
-			defer p.lock.Unlock()
-
+			cancel := p.cancelFns[key]
 			delete(p.clusters, key)
-			if cancel, ok := p.cancelFns[key]; ok {
+			delete(p.cancelFns, key)
+			delete(p.kubeconfig, key)
+			p.lock.Unlock()
+			if cancel != nil {
 				cancel()
 			}
 
@@ -203,11 +210,14 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 	}
 	log.V(3).Info("Found ClusterProfile")
 
-	p.lock.Lock()
-	defer p.lock.Unlock()
+	// Snapshot the manager under the lock; it can only be set once by
+	// SetupWithManager, before reconciles start.
+	p.lock.RLock()
+	mcMgr := p.mcMgr
+	p.lock.RUnlock()
 
 	// provider already started?
-	if p.mcMgr == nil {
+	if mcMgr == nil {
 		log.V(3).Info("Provider not started yet, requeuing")
 		return reconcile.Result{RequeueAfter: time.Second * 2}, nil
 	}
@@ -226,21 +236,30 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 	}
 
 	// already engaged and kubeconfig is not changed?
+	var staleCancel context.CancelFunc
+	p.lock.Lock()
 	if _, ok := p.clusters[key]; ok {
 		if p.kubeconfig[key] != nil && reflect.DeepEqual(p.kubeconfig[key], cfg) {
+			p.lock.Unlock()
 			log.Info("ClusterProfile already engaged and kubeconfig is unchanged, skipping")
 			return reconcile.Result{}, nil
 		}
 
 		log.Info("ClusterProfile already engaged but kubeconfig is changed, re-engaging the ClusterProfile")
 		// disengage existing cluster first if it exists.
-		if cancel, ok := p.cancelFns[key]; ok {
-			log.V(3).Info("Cancelling existing context for ClusterProfile")
-			cancel()
-			delete(p.clusters, key)
-			delete(p.cancelFns, key)
-			delete(p.kubeconfig, key)
-		}
+		staleCancel = p.cancelFns[key]
+		delete(p.clusters, key)
+		delete(p.cancelFns, key)
+		delete(p.kubeconfig, key)
+	}
+	// Snapshot the indexers registered so far; IndexField appends under the
+	// lock, so this snapshot is a prefix of p.indexers. Any indexer appended
+	// after this point is picked up by the publish-time recheck below.
+	indexers := append([]index(nil), p.indexers...)
+	p.lock.Unlock()
+	if staleCancel != nil {
+		log.V(3).Info("Cancelling existing context for ClusterProfile")
+		staleCancel()
 	}
 
 	// create cluster.
@@ -249,10 +268,12 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 		log.Error(err, "Failed to create cluster for ClusterProfile")
 		return reconcile.Result{}, fmt.Errorf("failed to create cluster for ClusterProfile=%s: %w", key, err)
 	}
-	for _, idx := range p.indexers {
+	applied := 0
+	for _, idx := range indexers {
 		if err := cl.GetCache().IndexField(ctx, idx.object, idx.field, idx.extractValue); err != nil {
 			return reconcile.Result{}, fmt.Errorf("failed to index field %q for %s=%s: %w", idx.field, idx.object.GetObjectKind().GroupVersionKind().String(), key, err)
 		}
+		applied++
 	}
 	clusterCtx, cancel := context.WithCancel(ctx)
 	go func() {
@@ -267,19 +288,42 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 		return reconcile.Result{}, fmt.Errorf("failed to sync cache for ClusterProfile=%s", key)
 	}
 
-	// remember.
-	p.clusters[key] = cl
-	p.cancelFns[key] = cancel
-	p.kubeconfig[key] = cfg
+	// Publish the cluster once every indexer registered so far has been
+	// applied to it. IndexField appends under p.lock and, in the same
+	// critical section, snapshots p.clusters to apply to. So relative to the
+	// publish below, an indexer registered during setup is either in the
+	// snapshot applied above, in the pending suffix applied here (before the
+	// cluster is visible, hence before IndexField can see it), or registered
+	// after publish and applied by IndexField itself: none is missed and
+	// none is applied twice.
+	for {
+		p.lock.Lock()
+		if len(p.indexers) == applied {
+			p.clusters[key] = cl
+			p.cancelFns[key] = cancel
+			p.kubeconfig[key] = cfg
+			p.lock.Unlock()
+			break
+		}
+		pending := append([]index(nil), p.indexers[applied:]...)
+		p.lock.Unlock()
+
+		for _, idx := range pending {
+			if err := cl.GetCache().IndexField(ctx, idx.object, idx.field, idx.extractValue); err != nil {
+				cancel()
+				log.Error(err, "failed to index field for ClusterProfile")
+				return reconcile.Result{}, fmt.Errorf("failed to index field %q for %s=%s: %w", idx.field, idx.object.GetObjectKind().GroupVersionKind().String(), key, err)
+			}
+			applied++
+		}
+	}
 
 	log.Info("Added new cluster for ClusterProfile")
 
 	// engage manager.
-	if err := p.mcMgr.Engage(clusterCtx, key, cl); err != nil {
+	if err := mcMgr.Engage(clusterCtx, key, cl); err != nil {
+		p.removeCluster(key)
 		log.Error(err, "failed to engage manager for ClusterProfile")
-		delete(p.clusters, key)
-		delete(p.cancelFns, key)
-		delete(p.kubeconfig, key)
 		return reconcile.Result{}, err
 	}
 
@@ -287,20 +331,39 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 	return reconcile.Result{}, nil
 }
 
+// removeCluster deletes the cluster state for key and cancels its context.
+func (p *Provider) removeCluster(key multicluster.ClusterName) {
+	p.lock.Lock()
+	cancel := p.cancelFns[key]
+	delete(p.clusters, key)
+	delete(p.cancelFns, key)
+	delete(p.kubeconfig, key)
+	p.lock.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // IndexField indexes a field on all clusters, existing and future.
 func (p *Provider) IndexField(ctx context.Context, obj client.Object, field string, extractValue client.IndexerFunc) error {
+	// Save for future clusters and snapshot the existing ones under the lock,
+	// then release it: applying the index is a blocking cache call and must
+	// not run while holding the provider lock. Clusters published after the
+	// snapshot pick the indexer up from p.indexers during their own setup.
 	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	// save for future clusters.
 	p.indexers = append(p.indexers, index{
 		object:       obj,
 		field:        field,
 		extractValue: extractValue,
 	})
+	existing := make(map[multicluster.ClusterName]cluster.Cluster, len(p.clusters))
+	for name, cl := range p.clusters {
+		existing[name] = cl
+	}
+	p.lock.Unlock()
 
 	// apply to existing clusters.
-	for clusterProfileName, cl := range p.clusters {
+	for clusterProfileName, cl := range existing {
 		if err := cl.GetCache().IndexField(ctx, obj, field, extractValue); err != nil {
 			p.log.Error(err, "Failed to index field on existing cluster", "field", field, "clusterprofile", clusterProfileName)
 			return fmt.Errorf("failed to index field %q on ClusterProfile %q: %w", field, clusterProfileName, err)
