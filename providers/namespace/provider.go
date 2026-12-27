@@ -105,7 +105,14 @@ func (p *Provider) Start(ctx context.Context, aware multicluster.Aware) error {
 			}
 		},
 		DeleteFunc: func(obj interface{}) {
-			ns := obj.(*corev1.Namespace)
+			if tombStone, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+				obj = tombStone.Obj
+			}
+			ns, ok := obj.(*corev1.Namespace)
+			if !ok {
+				utilruntime.HandleError(fmt.Errorf("unexpected object of type %T in the namespace delete handler", obj))
+				return
+			}
 
 			clusterName := multicluster.ClusterName(ns.Name)
 			p.lock.RLock()
