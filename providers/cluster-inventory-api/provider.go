@@ -176,11 +176,6 @@ func (p *Provider) Get(_ context.Context, clusterName multicluster.ClusterName) 
 }
 
 // Reconcile is the reconcile loop for the Cluster Inventory API cluster Provider.
-//
-// p.lock is only ever held for short map/slice reads and writes. No blocking
-// member operation (readiness checks, kubeconfig retrieval, cluster creation,
-// cache indexing/sync, or Engage) runs while the lock is held, so a slow or
-// hung member setup cannot block Get for already engaged clusters.
 func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	key := multicluster.ClusterName(req.NamespacedName.String())
 
