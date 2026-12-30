@@ -18,6 +18,8 @@ package clusterinventoryapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -54,9 +56,17 @@ type recordingCache struct {
 	cache.Cache
 	mu      sync.Mutex
 	indexed []string
+	// beforeIndexField, if set, runs at the start of every IndexField call,
+	// before the call is recorded. Tests use it to pause a member's setup.
+	beforeIndexField func(ctx context.Context) error
 }
 
-func (c *recordingCache) IndexField(_ context.Context, _ client.Object, field string, _ client.IndexerFunc) error {
+func (c *recordingCache) IndexField(ctx context.Context, _ client.Object, field string, _ client.IndexerFunc) error {
+	if c.beforeIndexField != nil {
+		if err := c.beforeIndexField(ctx); err != nil {
+			return err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.indexed = append(c.indexed, field)
@@ -295,8 +305,8 @@ func TestIndexFieldDuringBlockedSetup(t *testing.T) {
 	// reach A immediately, and must reach B once B publishes.
 	idxDone := make(chan error, 1)
 	go func() {
-		idxDone <- p.IndexField(ctx, &corev1.ConfigMap{}, "type", func(obj client.Object) []string {
-			return []string{obj.GetLabels()["type"]}
+		idxDone <- p.IndexField(ctx, &corev1.ConfigMap{}, lockTestIndexField, func(obj client.Object) []string {
+			return []string{obj.GetLabels()[lockTestIndexField]}
 		})
 	}()
 	select {
@@ -307,7 +317,7 @@ func TestIndexFieldDuringBlockedSetup(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("IndexField blocked behind in-progress cluster setup (#229)")
 	}
-	if got := clusterA.cache.fields(); len(got) != 1 || got[0] != "type" {
+	if got := clusterA.cache.fields(); len(got) != 1 || got[0] != lockTestIndexField {
 		t.Fatalf("expected index applied once to engaged cluster A, got %v", got)
 	}
 
@@ -320,7 +330,390 @@ func TestIndexFieldDuringBlockedSetup(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("reconcile of cluster B did not finish after release")
 	}
-	if got := clusterB.cache.fields(); len(got) != 1 || got[0] != "type" {
+	if got := clusterB.cache.fields(); len(got) != 1 || got[0] != lockTestIndexField {
 		t.Fatalf("expected index applied exactly once to new cluster B, got %v", got)
 	}
+}
+
+const (
+	// lockTestIndexField is the field name of the index the tests register.
+	lockTestIndexField = "type"
+
+	lockTestClusterA = multicluster.ClusterName("default/a")
+	lockTestClusterB = multicluster.ClusterName("default/b")
+)
+
+// gate pauses a fake callback until the test releases it.
+type gate struct {
+	entered     chan struct{}
+	released    chan struct{}
+	enterOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+// newGate returns a gate that is released on test cleanup, so a paused
+// callback never outlives a failed test.
+func newGate(t *testing.T) *gate {
+	t.Helper()
+	g := &gate{entered: make(chan struct{}), released: make(chan struct{})}
+	t.Cleanup(g.release)
+	return g
+}
+
+// pause signals that the callback was reached, then blocks until the gate is
+// released or ctx is cancelled.
+func (g *gate) pause(ctx context.Context) error {
+	g.enterOnce.Do(func() { close(g.entered) })
+	select {
+	case <-g.released:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *gate) release() { g.releaseOnce.Do(func() { close(g.released) }) }
+
+// lockTestEnv is a provider with ClusterProfiles "a" and "b" backed by fake
+// clusters and a fake manager whose Engage succeeds immediately.
+type lockTestEnv struct {
+	ctx      context.Context
+	p        *Provider
+	mgr      *fakeManager
+	clusterA *fakeCluster
+	clusterB *fakeCluster
+}
+
+func newLockTestEnv(t *testing.T) *lockTestEnv {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	e := &lockTestEnv{
+		ctx:      ctx,
+		clusterA: &fakeCluster{cache: &recordingCache{}},
+		clusterB: &fakeCluster{cache: &recordingCache{}},
+		mgr: &fakeManager{
+			engage: func(_ context.Context, _ multicluster.ClusterName, _ cluster.Cluster) error {
+				return nil
+			},
+		},
+	}
+	e.p = newLockTestProvider(t, []string{"a", "b"}, func(_ context.Context, clp *clusterinventoryv1alpha2.ClusterProfile, _ *rest.Config, _ ...cluster.Option) (cluster.Cluster, error) {
+		switch clp.Name {
+		case "a":
+			return e.clusterA, nil
+		case "b":
+			return e.clusterB, nil
+		default:
+			return nil, fmt.Errorf("unexpected ClusterProfile %q", clp.Name)
+		}
+	})
+	e.p.mcMgr = e.mgr
+	return e
+}
+
+// engageA engages cluster A through the real Reconcile path.
+func (e *lockTestEnv) engageA(t *testing.T) {
+	t.Helper()
+	if _, err := e.p.Reconcile(e.ctx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: "default", Name: "a"}}); err != nil {
+		t.Fatalf("reconcile of cluster A failed: %v", err)
+	}
+}
+
+// reconcileB runs cluster B's reconcile in a goroutine and returns the
+// channel its result is delivered on.
+func (e *lockTestEnv) reconcileB(ctx context.Context) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.p.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: "default", Name: "b"}})
+		done <- err
+	}()
+	return done
+}
+
+// registerIndex registers the lockTestIndexField index on the provider.
+func (e *lockTestEnv) registerIndex() error {
+	return e.p.IndexField(e.ctx, &corev1.ConfigMap{}, lockTestIndexField, func(obj client.Object) []string {
+		return []string{obj.GetLabels()[lockTestIndexField]}
+	})
+}
+
+// waitPaused waits until B's reconcile is paused in g, and fails if the
+// reconcile returns first.
+func waitPaused(t *testing.T, g *gate, done <-chan error, call string) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case err := <-done:
+		t.Fatalf("reconcile of cluster B returned before reaching %s: %v", call, err)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("reconcile of cluster B never reached %s", call)
+	}
+}
+
+// waitDone returns the result of B's reconcile.
+func waitDone(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("reconcile of cluster B did not finish")
+		return nil
+	}
+}
+
+// requireStillPaused fails if B's reconcile has already returned.
+func requireStillPaused(t *testing.T, done <-chan error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		t.Fatalf("reconcile of cluster B returned before it was released: %v", err)
+	default:
+	}
+}
+
+// get calls Provider.Get. Get runs in a goroutine only so that a held
+// provider lock fails the test with a message instead of hanging it.
+func (e *lockTestEnv) get(t *testing.T, name multicluster.ClusterName, when string) (cluster.Cluster, error) {
+	t.Helper()
+	type getResult struct {
+		cl  cluster.Cluster
+		err error
+	}
+	got := make(chan getResult, 1)
+	go func() {
+		cl, err := e.p.Get(e.ctx, name)
+		got <- getResult{cl: cl, err: err}
+	}()
+	select {
+	case r := <-got:
+		return r.cl, r.err
+	case <-time.After(10 * time.Second):
+		t.Fatalf("Get(%s) blocked %s (#229)", name, when)
+		return nil, nil
+	}
+}
+
+// requireGetA verifies that Get returns the exact cluster A.
+func (e *lockTestEnv) requireGetA(t *testing.T, when string) {
+	t.Helper()
+	if cl, err := e.get(t, lockTestClusterA, when); err != nil || cl != cluster.Cluster(e.clusterA) {
+		t.Fatalf("Get(A) %s = %v, %v; want cluster A", when, cl, err)
+	}
+}
+
+// requireBHidden verifies that Get does not return cluster B.
+func (e *lockTestEnv) requireBHidden(t *testing.T, when string) {
+	t.Helper()
+	if cl, err := e.get(t, lockTestClusterB, when); !errors.Is(err, multicluster.ErrClusterNotFound) {
+		t.Fatalf("Get(B) %s = %v, %v; want ErrClusterNotFound", when, cl, err)
+	}
+}
+
+// requireBVisible verifies that Get returns the exact cluster B.
+func (e *lockTestEnv) requireBVisible(t *testing.T, when string) {
+	t.Helper()
+	if cl, err := e.get(t, lockTestClusterB, when); err != nil || cl != cluster.Cluster(e.clusterB) {
+		t.Fatalf("Get(B) %s = %v, %v; want cluster B", when, cl, err)
+	}
+}
+
+// TestGetWhileMemberCallbackBlocked guards the lock scope from #229 at the
+// two member calls that follow NewCluster: the new cluster's cache.IndexField
+// and manager.Engage. While cluster B is paused inside one of them, Get must
+// still return the already engaged cluster A, and must not return B, which
+// only becomes visible once it has been engaged. Each subtest fails (Get
+// times out) if the matching call is moved back under p.lock.
+func TestGetWhileMemberCallbackBlocked(t *testing.T) {
+	tests := []struct {
+		name string
+		// call names the member call B is paused in, for failure messages.
+		call string
+		// registerIndex registers an index on the provider before any
+		// reconcile, so that B's setup calls IndexField on its cache.
+		registerIndex bool
+		// install wires the gate into B's side of the fakes only; A's
+		// callbacks stay unblocked.
+		install func(e *lockTestEnv, g *gate)
+	}{
+		{
+			name:          "cache IndexField",
+			call:          "cache.IndexField",
+			registerIndex: true,
+			install: func(e *lockTestEnv, g *gate) {
+				e.clusterB.cache.beforeIndexField = g.pause
+			},
+		},
+		{
+			name: "manager Engage",
+			call: "manager.Engage",
+			install: func(e *lockTestEnv, g *gate) {
+				e.mgr.engage = func(ctx context.Context, name multicluster.ClusterName, _ cluster.Cluster) error {
+					if name == lockTestClusterB {
+						return g.pause(ctx)
+					}
+					return nil
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLockTestEnv(t)
+			g := newGate(t)
+			tc.install(e, g)
+
+			if tc.registerIndex {
+				// No cluster exists yet, so this only records the indexer.
+				if err := e.registerIndex(); err != nil {
+					t.Fatalf("IndexField failed: %v", err)
+				}
+			}
+			e.engageA(t)
+
+			done := e.reconcileB(e.ctx)
+			waitPaused(t, g, done, tc.call)
+
+			when := "while cluster B was paused in " + tc.call
+			e.requireGetA(t, when)
+			e.requireBHidden(t, when)
+			requireStillPaused(t, done)
+
+			g.release()
+			if err := waitDone(t, done); err != nil {
+				t.Fatalf("reconcile of cluster B failed after release: %v", err)
+			}
+			e.requireBVisible(t, "after cluster B was engaged")
+		})
+	}
+}
+
+// TestClusterStaysHiddenWhenEngageFails verifies that a cluster whose Engage
+// fails is never returned by Get, that its context is cancelled so its
+// per-cluster work stops, and that the engaged cluster A is unaffected.
+func TestClusterStaysHiddenWhenEngageFails(t *testing.T) {
+	errEngage := errors.New("engage failed")
+
+	tests := []struct {
+		name string
+		// cancelWhilePaused pauses B inside Engage and cancels the reconcile
+		// context; otherwise Engage returns errEngage right away.
+		cancelWhilePaused bool
+		wantErr           error
+	}{
+		{name: "Engage returns an error", wantErr: errEngage},
+		{name: "context cancelled while Engage is paused", cancelWhilePaused: true, wantErr: context.Canceled},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newLockTestEnv(t)
+			g := newGate(t)
+
+			// clusterCtxB receives the context cluster B was engaged with.
+			clusterCtxB := make(chan context.Context, 1)
+			e.mgr.engage = func(ctx context.Context, name multicluster.ClusterName, _ cluster.Cluster) error {
+				if name != lockTestClusterB {
+					return nil
+				}
+				clusterCtxB <- ctx
+				if tc.cancelWhilePaused {
+					return g.pause(ctx)
+				}
+				return errEngage
+			}
+			e.engageA(t)
+
+			// B gets its own context so that cancelling it leaves A alone.
+			ctxB, cancelB := context.WithCancel(e.ctx)
+			defer cancelB()
+			done := e.reconcileB(ctxB)
+			if tc.cancelWhilePaused {
+				waitPaused(t, g, done, "manager.Engage")
+				e.requireBHidden(t, "while cluster B was paused in manager.Engage")
+				cancelB()
+			}
+
+			if err := waitDone(t, done); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("reconcile of cluster B returned %v; want %v", err, tc.wantErr)
+			}
+			e.requireBHidden(t, "after Engage failed")
+			e.requireGetA(t, "after Engage failed for cluster B")
+
+			select {
+			case ctx := <-clusterCtxB:
+				select {
+				case <-ctx.Done():
+				case <-time.After(10 * time.Second):
+					t.Fatal("cluster B's context was not cancelled after Engage failed")
+				}
+			default:
+				t.Fatal("Engage was not called for cluster B")
+			}
+		})
+	}
+}
+
+// TestIndexFieldWhileEngagePaused verifies that an indexer registered while
+// a new cluster is paused inside Engage does not block, and is applied to
+// that cluster exactly once, before the cluster becomes visible through Get.
+func TestIndexFieldWhileEngagePaused(t *testing.T) {
+	e := newLockTestEnv(t)
+	g := newGate(t)
+	e.mgr.engage = func(ctx context.Context, name multicluster.ClusterName, _ cluster.Cluster) error {
+		if name == lockTestClusterB {
+			return g.pause(ctx)
+		}
+		return nil
+	}
+	// Record whether B is visible through Get at the moment the index is
+	// applied to its cache. The provider calls IndexField without holding
+	// its lock, so calling Get from here is safe.
+	visibleAtIndex := make(chan bool, 4)
+	e.clusterB.cache.beforeIndexField = func(ctx context.Context) error {
+		_, err := e.p.Get(ctx, lockTestClusterB)
+		visibleAtIndex <- err == nil
+		return nil
+	}
+	e.engageA(t)
+
+	done := e.reconcileB(e.ctx)
+	waitPaused(t, g, done, "manager.Engage")
+
+	// Register an index while B is paused in Engage.
+	idxDone := make(chan error, 1)
+	go func() { idxDone <- e.registerIndex() }()
+	select {
+	case err := <-idxDone:
+		if err != nil {
+			t.Fatalf("IndexField failed while cluster B was paused in manager.Engage: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("IndexField blocked while cluster B was paused in manager.Engage (#229)")
+	}
+	if got := e.clusterA.cache.fields(); len(got) != 1 || got[0] != lockTestIndexField {
+		t.Fatalf("expected index applied once to engaged cluster A, got %v", got)
+	}
+	e.requireBHidden(t, "while cluster B was paused in manager.Engage")
+	requireStillPaused(t, done)
+
+	g.release()
+	if err := waitDone(t, done); err != nil {
+		t.Fatalf("reconcile of cluster B failed after release: %v", err)
+	}
+	if got := e.clusterB.cache.fields(); len(got) != 1 || got[0] != lockTestIndexField {
+		t.Fatalf("expected index applied exactly once to cluster B, got %v", got)
+	}
+	select {
+	case visible := <-visibleAtIndex:
+		if visible {
+			t.Fatal("cluster B was visible through Get before the pending index was applied to it")
+		}
+	default:
+		t.Fatal("index was never applied to cluster B's cache")
+	}
+	e.requireBVisible(t, "after cluster B was engaged")
 }

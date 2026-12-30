@@ -283,8 +283,17 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 		return reconcile.Result{}, fmt.Errorf("failed to sync cache for ClusterProfile=%s", key)
 	}
 
-	// Publish the cluster once every indexer registered so far has been
-	// applied to it. IndexField appends under p.lock and, in the same
+	// engage manager. The cluster is not visible through Get yet, and
+	// p.lock is not held.
+	if err := mcMgr.Engage(clusterCtx, key, cl); err != nil {
+		cancel()
+		log.Error(err, "failed to engage manager for ClusterProfile")
+		return reconcile.Result{}, err
+	}
+	log.Info("Cluster engaged manager for ClusterProfile")
+
+	// Publish the engaged cluster once every indexer registered so far has
+	// been applied to it. IndexField appends under p.lock and, in the same
 	// critical section, snapshots p.clusters to apply to. So relative to the
 	// publish below, an indexer registered during setup is either in the
 	// snapshot applied above, in the pending suffix applied here (before the
@@ -292,16 +301,10 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 	// after publish and applied by IndexField itself: none is missed and
 	// none is applied twice.
 	for {
-		p.lock.Lock()
-		if len(p.indexers) == applied {
-			p.clusters[key] = cl
-			p.cancelFns[key] = cancel
-			p.kubeconfig[key] = cfg
-			p.lock.Unlock()
+		pending := p.publishIfIndexed(key, cl, cancel, cfg, applied)
+		if len(pending) == 0 {
 			break
 		}
-		pending := append([]index(nil), p.indexers[applied:]...)
-		p.lock.Unlock()
 
 		for _, idx := range pending {
 			if err := cl.GetCache().IndexField(ctx, idx.object, idx.field, idx.extractValue); err != nil {
@@ -314,29 +317,26 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 	}
 
 	log.Info("Added new cluster for ClusterProfile")
-
-	// engage manager.
-	if err := mcMgr.Engage(clusterCtx, key, cl); err != nil {
-		p.removeCluster(key)
-		log.Error(err, "failed to engage manager for ClusterProfile")
-		return reconcile.Result{}, err
-	}
-
-	log.Info("Cluster engaged manager for ClusterProfile")
 	return reconcile.Result{}, nil
 }
 
-// removeCluster deletes the cluster state for key and cancels its context.
-func (p *Provider) removeCluster(key multicluster.ClusterName) {
+// publishIfIndexed makes the cluster visible to Get if the first applied
+// entries of p.indexers are all there is, and returns nil. Otherwise it
+// publishes nothing and returns the indexers that still have to be applied.
+// The check and the map writes share one critical section, so no indexer can
+// be registered between them. The caller applies the returned indexers
+// without holding p.lock.
+func (p *Provider) publishIfIndexed(key multicluster.ClusterName, cl cluster.Cluster, cancel context.CancelFunc, cfg *rest.Config, applied int) []index {
 	p.lock.Lock()
-	cancel := p.cancelFns[key]
-	delete(p.clusters, key)
-	delete(p.cancelFns, key)
-	delete(p.kubeconfig, key)
-	p.lock.Unlock()
-	if cancel != nil {
-		cancel()
+	defer p.lock.Unlock()
+
+	if len(p.indexers) > applied {
+		return append([]index(nil), p.indexers[applied:]...)
 	}
+	p.clusters[key] = cl
+	p.cancelFns[key] = cancel
+	p.kubeconfig[key] = cfg
+	return nil
 }
 
 // IndexField indexes a field on all clusters, existing and future.
