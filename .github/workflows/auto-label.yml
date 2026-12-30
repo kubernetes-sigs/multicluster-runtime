@@ -5,10 +5,19 @@ on:
     types:
       - opened
       - reopened
+
+permissions: {}
+
+concurrency:
+  group: auto-label-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   label_issues:
+    name: Label issues
     runs-on: ubuntu-latest
     permissions:
+      # Required to add labels to newly opened or reopened issues.
       issues: write
     steps:
       - run: gh issue edit "$NUMBER" --add-label "$LABELS"

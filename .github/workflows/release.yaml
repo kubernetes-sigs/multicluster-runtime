@@ -8,11 +8,16 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Create draft release
     runs-on: ubuntu-latest
     permissions:
+      # Required to create draft GitHub releases.
       contents: write
     steps:
       - name: Create draft release
