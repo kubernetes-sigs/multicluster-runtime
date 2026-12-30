@@ -249,7 +249,7 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 	}
 	// Snapshot the indexers registered so far; IndexField appends under the
 	// lock, so this snapshot is a prefix of p.indexers. Any indexer appended
-	// after this point is picked up by the publish-time recheck below.
+	// after this point is picked up by the rechecks before and after Engage.
 	indexers := append([]index(nil), p.indexers...)
 	p.lock.Unlock()
 	if staleCancel != nil {
@@ -283,6 +283,22 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 		return reconcile.Result{}, fmt.Errorf("failed to sync cache for ClusterProfile=%s", key)
 	}
 
+	// Apply the indexers registered during setup before Engage, so the
+	// cluster is engaged with them in place. The locked observation that
+	// none is pending is the pre-Engage boundary.
+	for {
+		pending := p.pendingIndexers(applied)
+		if len(pending) == 0 {
+			break
+		}
+		if err := applyIndexers(ctx, cl, key, pending); err != nil {
+			cancel()
+			log.Error(err, "failed to index field for ClusterProfile")
+			return reconcile.Result{}, err
+		}
+		applied += len(pending)
+	}
+
 	// engage manager. The cluster is not visible through Get yet, and
 	// p.lock is not held.
 	if err := mcMgr.Engage(clusterCtx, key, cl); err != nil {
@@ -293,31 +309,49 @@ func (p *Provider) Reconcile(ctx context.Context, req reconcile.Request) (reconc
 	log.Info("Cluster engaged manager for ClusterProfile")
 
 	// Publish the engaged cluster once every indexer registered so far has
-	// been applied to it. IndexField appends under p.lock and, in the same
-	// critical section, snapshots p.clusters to apply to. So relative to the
-	// publish below, an indexer registered during setup is either in the
-	// snapshot applied above, in the pending suffix applied here (before the
-	// cluster is visible, hence before IndexField can see it), or registered
-	// after publish and applied by IndexField itself: none is missed and
-	// none is applied twice.
+	// been applied to it, catching up on those registered after the
+	// pre-Engage boundary, including while Engage was running. IndexField
+	// appends under p.lock and, in the same critical section, snapshots
+	// p.clusters to apply to. So relative to the publish below, an indexer
+	// is either applied here before the cluster is visible (hence before
+	// IndexField can see it), or registered after publish and applied by
+	// IndexField itself: none is missed and, as applied only ever advances
+	// along p.indexers, none is applied twice.
 	for {
 		pending := p.publishIfIndexed(key, cl, cancel, cfg, applied)
 		if len(pending) == 0 {
 			break
 		}
-
-		for _, idx := range pending {
-			if err := cl.GetCache().IndexField(ctx, idx.object, idx.field, idx.extractValue); err != nil {
-				cancel()
-				log.Error(err, "failed to index field for ClusterProfile")
-				return reconcile.Result{}, fmt.Errorf("failed to index field %q for %s=%s: %w", idx.field, idx.object.GetObjectKind().GroupVersionKind().String(), key, err)
-			}
-			applied++
+		if err := applyIndexers(ctx, cl, key, pending); err != nil {
+			cancel()
+			log.Error(err, "failed to index field for ClusterProfile")
+			return reconcile.Result{}, err
 		}
+		applied += len(pending)
 	}
 
 	log.Info("Added new cluster for ClusterProfile")
 	return reconcile.Result{}, nil
+}
+
+// applyIndexers applies the given indexers to the cluster's cache. It must
+// be called without holding p.lock.
+func applyIndexers(ctx context.Context, cl cluster.Cluster, key multicluster.ClusterName, indexers []index) error {
+	for _, idx := range indexers {
+		if err := cl.GetCache().IndexField(ctx, idx.object, idx.field, idx.extractValue); err != nil {
+			return fmt.Errorf("failed to index field %q for %s=%s: %w", idx.field, idx.object.GetObjectKind().GroupVersionKind().String(), key, err)
+		}
+	}
+	return nil
+}
+
+// pendingIndexers returns a snapshot of the indexers registered after the
+// first applied entries of p.indexers.
+func (p *Provider) pendingIndexers(applied int) []index {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+
+	return append([]index(nil), p.indexers[applied:]...)
 }
 
 // publishIfIndexed makes the cluster visible to Get if the first applied

@@ -246,8 +246,9 @@ func TestGetResponsiveWhileMemberSetupBlocked(t *testing.T) {
 
 // TestIndexFieldDuringBlockedSetup verifies that an indexer registered while
 // a new cluster is being set up is applied to that cluster exactly once (not
-// missed, not duplicated), and that IndexField itself does not block behind
-// the in-progress setup.
+// missed, not duplicated), that it is already in place when the cluster is
+// engaged, and that IndexField itself does not block behind the in-progress
+// setup.
 func TestIndexFieldDuringBlockedSetup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	releaseB := make(chan struct{})
@@ -278,8 +279,14 @@ func TestIndexFieldDuringBlockedSetup(t *testing.T) {
 			return nil, nil
 		}
 	})
+	// fieldsAtEngageB receives the indexes present in B's cache when B's
+	// Engage starts.
+	fieldsAtEngageB := make(chan []string, 1)
 	p.mcMgr = &fakeManager{
-		engage: func(_ context.Context, _ multicluster.ClusterName, _ cluster.Cluster) error {
+		engage: func(_ context.Context, name multicluster.ClusterName, _ cluster.Cluster) error {
+			if name == lockTestClusterB {
+				fieldsAtEngageB <- clusterB.cache.fields()
+			}
 			return nil
 		},
 	}
@@ -329,6 +336,14 @@ func TestIndexFieldDuringBlockedSetup(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("reconcile of cluster B did not finish after release")
+	}
+	select {
+	case got := <-fieldsAtEngageB:
+		if len(got) != 1 || got[0] != lockTestIndexField {
+			t.Fatalf("expected index applied exactly once to cluster B when Engage started, got %v", got)
+		}
+	default:
+		t.Fatal("Engage was not called for cluster B")
 	}
 	if got := clusterB.cache.fields(); len(got) != 1 || got[0] != lockTestIndexField {
 		t.Fatalf("expected index applied exactly once to new cluster B, got %v", got)
