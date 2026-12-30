@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
+	fcache "k8s.io/client-go/tools/cache/testing"
 	"k8s.io/client-go/util/workqueue"
 
 	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -49,8 +50,9 @@ import (
 type fakeInformer struct {
 	crcache.Informer
 
-	lock     sync.Mutex
-	handlers map[*fakeRegistration]toolscache.ResourceEventHandler
+	lock        sync.Mutex
+	handlers    map[*fakeRegistration]toolscache.ResourceEventHandler
+	lastOptions toolscache.HandlerOptions
 }
 
 type fakeRegistration struct {
@@ -61,11 +63,12 @@ func newFakeInformer() *fakeInformer {
 	return &fakeInformer{handlers: map[*fakeRegistration]toolscache.ResourceEventHandler{}}
 }
 
-func (f *fakeInformer) AddEventHandlerWithResyncPeriod(h toolscache.ResourceEventHandler, _ time.Duration) (toolscache.ResourceEventHandlerRegistration, error) {
+func (f *fakeInformer) AddEventHandlerWithOptions(h toolscache.ResourceEventHandler, opts toolscache.HandlerOptions) (toolscache.ResourceEventHandlerRegistration, error) {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	reg := &fakeRegistration{}
 	f.handlers[reg] = h
+	f.lastOptions = opts
 	return reg, nil
 }
 
@@ -106,7 +109,7 @@ func (f *fakeInformer) delete(obj any) {
 
 type fakeCache struct {
 	crcache.Cache
-	informer *fakeInformer
+	informer crcache.Informer
 	unsynced bool
 }
 
@@ -118,6 +121,11 @@ func (c *fakeCache) WaitForCacheSync(ctx context.Context) bool {
 	if c.unsynced {
 		<-ctx.Done()
 		return false
+	}
+	if c.informer != nil {
+		if _, isFake := c.informer.(*fakeInformer); !isFake {
+			return toolscache.WaitForCacheSync(ctx.Done(), c.informer.HasSynced)
+		}
 	}
 	return true
 }
@@ -274,5 +282,39 @@ var _ = Describe("kind Start", func() {
 
 		Expect(start(srcCtx, src, "c1", cl)).To(MatchError(context.DeadlineExceeded))
 		Expect(inf.Registrations()).To(BeZero())
+	})
+
+	It("should leave ResyncPeriod nil so the informer default is used", func(ctx SpecContext) {
+		src := Kind(&corev1.ConfigMap{}, mchandler.TypedEnqueueRequestForObject[*corev1.ConfigMap]())
+		cl, inf := newFakeCluster()
+		Expect(start(ctx, src, "c1", cl)).To(Succeed())
+
+		Expect(inf.lastOptions.ResyncPeriod).To(BeNil())
+		Expect(inf.lastOptions.Logger).NotTo(BeNil())
+	})
+
+	It("should receive periodic resync events from the informer", func(ctx SpecContext) {
+		lw := fcache.NewFakeControllerSource()
+		DeferCleanup(lw.Shutdown)
+		lw.Add(configMap("resynced"))
+
+		inf := toolscache.NewSharedIndexInformer(lw, &corev1.ConfigMap{}, time.Second, toolscache.Indexers{})
+		infCtx, cancel := context.WithCancel(ctx)
+		DeferCleanup(cancel)
+		go inf.RunWithContext(infCtx)
+
+		cl := &fakeCluster{cache: &fakeCache{informer: inf}}
+		src := Kind(&corev1.ConfigMap{}, mchandler.TypedEnqueueRequestForObject[*corev1.ConfigMap]())
+		Expect(start(infCtx, src, "c1", cl)).To(Succeed())
+
+		// Initial list delivers an Add event; drain it first.
+		Eventually(func() []mcreconcile.Request {
+			return drain(q)
+		}, "2s", "50ms").Should(ContainElement(request("c1", "resynced")))
+
+		// Periodic resync from the informer delivers an Update event.
+		Eventually(func() []mcreconcile.Request {
+			return drain(q)
+		}, "5s", "100ms").Should(ContainElement(request("c1", "resynced")))
 	})
 })

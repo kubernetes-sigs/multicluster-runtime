@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"time"
 
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -61,7 +60,6 @@ func TypedKind[object client.Object, request mcreconcile.ClusterAware[request]](
 		handler:    handler,
 		predicates: predicates,
 		project:    func(_ cluster.Cluster, obj object) (object, error) { return obj, nil },
-		resync:     0, // no periodic resync by default
 	}
 }
 
@@ -70,7 +68,6 @@ type kind[object client.Object, request mcreconcile.ClusterAware[request]] struc
 	handler       mchandler.TypedEventHandlerFunc[object, request]
 	predicates    []predicate.TypedPredicate[object]
 	project       func(cluster.Cluster, object) (object, error)
-	resync        time.Duration
 	clusterFilter ClusterFilterFunc
 }
 
@@ -80,7 +77,6 @@ type clusterKind[object client.Object, request mcreconcile.ClusterAware[request]
 	obj         object
 	h           mchandler.TypedEventHandlerFunc[object, request]
 	preds       []predicate.TypedPredicate[object]
-	resync      time.Duration
 
 	mu           sync.Mutex
 	registration toolscache.ResourceEventHandlerRegistration
@@ -116,7 +112,6 @@ func (k *kind[object, request]) ForCluster(name multicluster.ClusterName, cl clu
 		obj:         obj,
 		h:           k.handler,
 		preds:       k.predicates,
-		resync:      k.resync,
 	}, shouldEngage, nil
 }
 
@@ -185,10 +180,13 @@ func (ck *clusterKind[object, request]) Start(ctx context.Context, q workqueue.T
 		return fmt.Errorf("error building event handler: %w", err)
 	}
 
-	// Register via removable API.
-	reg, addErr := inf.AddEventHandlerWithResyncPeriod(h, ck.resync)
+	// Register via removable API without overriding ResyncPeriod so the
+	// handler inherits the informer's default resync period (cache SyncPeriod).
+	reg, addErr := inf.AddEventHandlerWithOptions(h, toolscache.HandlerOptions{
+		Logger: &log,
+	})
 	if addErr != nil {
-		log.Error(addErr, "AddEventHandlerWithResyncPeriod failed")
+		log.Error(addErr, "AddEventHandlerWithOptions failed")
 		return addErr
 	}
 
